@@ -1,0 +1,232 @@
+#!/bin/bash
+# Resume or create a Codex session in a worktree-backed tmux session.
+#
+# Usage:
+#   cx [session-id-or-thread-name] [--worktree-name <name>] [--last]
+#
+# If the provided session reference does not resolve, a new Codex session is
+# created and seeded with that name as the initial prompt so the conversation
+# is named consistently.
+
+set -euo pipefail
+
+SESSION_REF=""
+WORKTREE_NAME=""
+USE_LAST=0
+SESSION_INDEX="$HOME/.codex/session_index.jsonl"
+SESSION_ID=""
+THREAD_NAME=""
+CREATE_NEW_SESSION=0
+
+usage() {
+  echo "Usage: cx [session-id-or-thread-name] [--worktree-name <name>] [--last]"
+  echo ""
+  echo "Resumes or creates a Codex session in a worktree and opens tmux there."
+  echo ""
+  echo "Arguments:"
+  echo "  session-id-or-thread-name  Optional Codex session id or exact thread name."
+  echo "  --worktree-name, -w        Optional worktree name override."
+  echo "  --last                     Use the most recently updated session."
+  echo ""
+  echo "Examples:"
+  echo "  cx"
+  echo "  cx --last"
+  echo "  cx 019d878b-695e-7fd2-9031-b9d13c1070a1"
+  echo "  cx \"Fix tool cache key collisions\""
+  echo "  cx --last --worktree-name tool-cache-fix"
+  echo "  cx handoff"
+}
+
+slugify() {
+  printf '%s' "$1" |
+    tr '[:upper:]' '[:lower:]' |
+    sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//; s/-{2,}/-/g'
+}
+
+require_dep() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    echo "Error: Required command not found: $1"
+    exit 1
+  fi
+}
+
+resolve_repo_root() {
+  local repo_root
+
+  repo_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  if [[ -n "$repo_root" ]]; then
+    printf '%s\n' "$repo_root"
+    return
+  fi
+
+  if [[ -d "$HOME/olympus/.git" ]]; then
+    printf '%s\n' "$HOME/olympus"
+    return
+  fi
+
+  echo "Error: Not in a git repository and couldn't find ~/olympus"
+  exit 1
+}
+
+select_session_interactively() {
+  local choices selection
+
+  choices="$(jq -r -s '
+    sort_by(.updated_at) | reverse | .[:20]
+    | to_entries[]
+    | "\(.key + 1)|\(.value.id)|\(.value.thread_name)"
+  ' "$SESSION_INDEX")"
+
+  if [[ -z "$choices" ]]; then
+    echo "Error: No Codex sessions found in $SESSION_INDEX"
+    exit 1
+  fi
+
+  echo "Recent Codex sessions:"
+  echo ""
+  while IFS='|' read -r index session_id thread_name; do
+    printf '  %2s. %s (%s)\n' "$index" "$thread_name" "$session_id"
+  done <<<"$choices"
+  echo ""
+  read -r -p "Select a session number: " selection
+
+  jq -r -s --arg selection "$selection" '
+    sort_by(.updated_at) | reverse | .[:20]
+    | .[($selection | tonumber) - 1]
+    | if . then @base64 else empty end
+  ' "$SESSION_INDEX"
+}
+
+resolve_session() {
+  local encoded
+
+  if [[ "$USE_LAST" -eq 1 ]]; then
+    encoded="$(jq -r -s 'sort_by(.updated_at) | reverse | .[0] | @base64' "$SESSION_INDEX")"
+  elif [[ -n "$SESSION_REF" ]]; then
+    encoded="$(jq -r -s --arg ref "$SESSION_REF" '
+      map(select(.id == $ref or .thread_name == $ref))
+      | sort_by(.updated_at) | reverse | .[0]
+      | if . then @base64 else empty end
+    ' "$SESSION_INDEX")"
+  else
+    encoded="$(select_session_interactively)"
+  fi
+
+  if [[ -z "$encoded" || "$encoded" == "null" ]]; then
+    if [[ -n "$SESSION_REF" && "$USE_LAST" -eq 0 ]]; then
+      CREATE_NEW_SESSION=1
+      THREAD_NAME="$SESSION_REF"
+      return
+    fi
+
+    echo "Error: Could not resolve a Codex session"
+    exit 1
+  fi
+
+  SESSION_ID="$(printf '%s' "$encoded" | base64 -d | jq -r '.id')"
+  THREAD_NAME="$(printf '%s' "$encoded" | base64 -d | jq -r '.thread_name')"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --worktree-name|-w)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --worktree-name requires a value"
+        exit 1
+      fi
+      WORKTREE_NAME="$2"
+      shift 2
+      ;;
+    --last)
+      USE_LAST=1
+      shift
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      if [[ -n "$SESSION_REF" ]]; then
+        echo "Error: Unexpected extra argument: $1"
+        exit 1
+      fi
+      SESSION_REF="$1"
+      shift
+      ;;
+  esac
+done
+
+require_dep codex
+require_dep git
+require_dep jq
+require_dep tmux
+
+if [[ ! -f "$SESSION_INDEX" ]]; then
+  if [[ -n "$SESSION_REF" && "$USE_LAST" -eq 0 ]]; then
+    CREATE_NEW_SESSION=1
+    THREAD_NAME="$SESSION_REF"
+  else
+    echo "Error: Codex session index not found at $SESSION_INDEX"
+    exit 1
+  fi
+fi
+
+if [[ "$CREATE_NEW_SESSION" -eq 0 ]]; then
+  resolve_session
+fi
+
+if [[ -z "$WORKTREE_NAME" ]]; then
+  WORKTREE_NAME="$(slugify "$THREAD_NAME")"
+fi
+
+if [[ -z "$WORKTREE_NAME" ]]; then
+  echo "Error: Could not derive a worktree name from thread name '$THREAD_NAME'"
+  exit 1
+fi
+
+REPO_ROOT="$(resolve_repo_root)"
+WORKTREE_BASE="$HOME/olympus-worktrees"
+WORKTREE_PATH="$WORKTREE_BASE/$WORKTREE_NAME"
+BRANCH_NAME="worktree-$WORKTREE_NAME"
+TMUX_SESSION_NAME="$WORKTREE_NAME"
+
+mkdir -p "$WORKTREE_BASE"
+
+if [[ ! -d "$WORKTREE_PATH" ]]; then
+  echo "Fetching latest branches..."
+  git -C "$REPO_ROOT" fetch origin
+
+  if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH_NAME"; then
+    echo "Creating worktree from existing branch $BRANCH_NAME..."
+    git -C "$REPO_ROOT" worktree add "$WORKTREE_PATH" "$BRANCH_NAME"
+  else
+    echo "Creating worktree $WORKTREE_NAME from origin/main..."
+    git -C "$REPO_ROOT" worktree add -b "$BRANCH_NAME" "$WORKTREE_PATH" origin/main
+  fi
+fi
+
+echo "Session:   $THREAD_NAME"
+echo "Worktree:  $WORKTREE_PATH"
+echo "Branch:    $BRANCH_NAME"
+echo "Tmux:      $TMUX_SESSION_NAME"
+echo ""
+
+if tmux has-session -t "$TMUX_SESSION_NAME" 2>/dev/null; then
+  echo "Attaching to existing tmux session..."
+else
+  if [[ "$CREATE_NEW_SESSION" -eq 1 ]]; then
+    echo "Starting a new Codex session in a new tmux session..."
+    tmux new-session -d -s "$TMUX_SESSION_NAME" -c "$WORKTREE_PATH" \
+      "exec codex -C \"$WORKTREE_PATH\" \"$THREAD_NAME\""
+  else
+    echo "Starting Codex in a new tmux session..."
+    tmux new-session -d -s "$TMUX_SESSION_NAME" -c "$WORKTREE_PATH" \
+      "exec codex resume \"$SESSION_ID\" --cd \"$WORKTREE_PATH\""
+  fi
+fi
+
+if [[ -n "${TMUX:-}" ]]; then
+  exec tmux switch-client -t "$TMUX_SESSION_NAME"
+else
+  exec tmux attach-session -t "$TMUX_SESSION_NAME"
+fi
