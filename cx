@@ -1,8 +1,9 @@
 #!/bin/bash
-# Resume or create a Codex session in a worktree-backed tmux session.
+# Open or delete a Codex worktree-backed tmux session.
 #
 # Usage:
 #   cx [session-id-or-thread-name] [--worktree-name <name>] [--last]
+#   cx delete <session-id-or-thread-name-or-worktree-name> [--worktree-name <name>] [--last] [--force]
 #
 # If the provided session reference does not resolve, a new Codex session is
 # created and seeded with that name as the initial prompt so the conversation
@@ -10,23 +11,30 @@
 
 set -euo pipefail
 
+ACTION="open"
 SESSION_REF=""
 WORKTREE_NAME=""
 USE_LAST=0
+FORCE_DELETE=0
 SESSION_INDEX="$HOME/.codex/session_index.jsonl"
 SESSION_ID=""
 THREAD_NAME=""
 CREATE_NEW_SESSION=0
 
 usage() {
-  echo "Usage: cx [session-id-or-thread-name] [--worktree-name <name>] [--last]"
+  echo "Usage:"
+  echo "  cx [session-id-or-thread-name] [--worktree-name <name>] [--last]"
+  echo "  cx delete <session-id-or-thread-name-or-worktree-name> [--worktree-name <name>] [--last] [--force]"
+  echo "  cx rm <session-id-or-thread-name-or-worktree-name> [--worktree-name <name>] [--last] [--force]"
   echo ""
   echo "Resumes or creates a Codex session in a worktree and opens tmux there."
+  echo "Deletes a worktree by closing tmux and removing the git worktree."
   echo ""
   echo "Arguments:"
   echo "  session-id-or-thread-name  Optional Codex session id or exact thread name."
   echo "  --worktree-name, -w        Optional worktree name override."
   echo "  --last                     Use the most recently updated session."
+  echo "  --force                    Force worktree removal for delete/rm."
   echo ""
   echo "Examples:"
   echo "  cx"
@@ -35,6 +43,8 @@ usage() {
   echo "  cx \"Fix tool cache key collisions\""
   echo "  cx --last --worktree-name tool-cache-fix"
   echo "  cx handoff"
+  echo "  cx delete handoff"
+  echo "  cx rm --last"
 }
 
 slugify() {
@@ -68,6 +78,10 @@ resolve_repo_root() {
   exit 1
 }
 
+resolve_worktree_base() {
+  printf '%s\n' "$HOME/olympus-worktrees"
+}
+
 select_session_interactively() {
   local choices selection
 
@@ -97,7 +111,7 @@ select_session_interactively() {
   ' "$SESSION_INDEX"
 }
 
-resolve_session() {
+resolve_session_if_possible() {
   local encoded
 
   if [[ "$USE_LAST" -eq 1 ]]; then
@@ -113,22 +127,103 @@ resolve_session() {
   fi
 
   if [[ -z "$encoded" || "$encoded" == "null" ]]; then
-    if [[ -n "$SESSION_REF" && "$USE_LAST" -eq 0 ]]; then
-      CREATE_NEW_SESSION=1
-      THREAD_NAME="$SESSION_REF"
-      return
-    fi
-
-    echo "Error: Could not resolve a Codex session"
-    exit 1
+    return 1
   fi
 
   SESSION_ID="$(printf '%s' "$encoded" | base64 -d | jq -r '.id')"
   THREAD_NAME="$(printf '%s' "$encoded" | base64 -d | jq -r '.thread_name')"
+  return 0
+}
+
+resolve_open_target() {
+  if [[ "$CREATE_NEW_SESSION" -eq 0 ]] && resolve_session_if_possible; then
+    return
+  fi
+
+  if [[ -n "$SESSION_REF" && "$USE_LAST" -eq 0 ]]; then
+    CREATE_NEW_SESSION=1
+    THREAD_NAME="$SESSION_REF"
+    return
+  fi
+
+  echo "Error: Could not resolve a Codex session"
+  exit 1
+}
+
+resolve_delete_target() {
+  if [[ "$USE_LAST" -eq 1 || -n "$SESSION_REF" ]]; then
+    if [[ -f "$SESSION_INDEX" ]] && resolve_session_if_possible; then
+      :
+    elif [[ -n "$SESSION_REF" && -z "$WORKTREE_NAME" ]]; then
+      THREAD_NAME="$SESSION_REF"
+    else
+      echo "Error: Could not resolve a Codex session"
+      exit 1
+    fi
+  fi
+
+  if [[ -z "$WORKTREE_NAME" && -n "$THREAD_NAME" ]]; then
+    WORKTREE_NAME="$(slugify "$THREAD_NAME")"
+  fi
+
+  if [[ -z "$WORKTREE_NAME" ]]; then
+    echo "Error: delete requires a worktree name, thread name, session id, or --last"
+    exit 1
+  fi
+}
+
+delete_worktree() {
+  local repo_root worktree_base worktree_path tmux_session_name remove_args
+
+  repo_root="$(resolve_repo_root)"
+  worktree_base="$(resolve_worktree_base)"
+  worktree_path="$worktree_base/$WORKTREE_NAME"
+  tmux_session_name="$WORKTREE_NAME"
+
+  echo "Worktree:  $worktree_path"
+  echo "Tmux:      $tmux_session_name"
+  if [[ -n "$THREAD_NAME" ]]; then
+    echo "Session:   $THREAD_NAME"
+  fi
+  echo ""
+
+  if [[ -n "${TMUX:-}" ]]; then
+    echo "Error: Refusing to run delete from inside tmux."
+    echo "Run 'cx delete $WORKTREE_NAME' from a normal shell outside tmux."
+    exit 1
+  fi
+
+  if tmux has-session -t "$tmux_session_name" 2>/dev/null; then
+    echo "Closing tmux session..."
+    tmux kill-session -t "$tmux_session_name"
+  else
+    echo "Tmux session not running."
+  fi
+
+  if [[ ! -d "$worktree_path" ]]; then
+    echo "Error: Worktree path does not exist: $worktree_path"
+    exit 1
+  fi
+
+  remove_args=()
+  if [[ "$FORCE_DELETE" -eq 1 ]]; then
+    remove_args+=(--force)
+  fi
+
+  echo "Removing git worktree..."
+  git -C "$repo_root" worktree remove "${remove_args[@]}" "$worktree_path"
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    delete|rm|remove)
+      if [[ -n "$SESSION_REF" || "$USE_LAST" -eq 1 || -n "$WORKTREE_NAME" || "$FORCE_DELETE" -eq 1 ]]; then
+        echo "Error: Command must come before other arguments"
+        exit 1
+      fi
+      ACTION="delete"
+      shift
+      ;;
     --worktree-name|-w)
       if [[ $# -lt 2 ]]; then
         echo "Error: --worktree-name requires a value"
@@ -139,6 +234,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --last)
       USE_LAST=1
+      shift
+      ;;
+    --force)
+      FORCE_DELETE=1
       shift
       ;;
     --help|-h)
@@ -156,77 +255,81 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-require_dep codex
 require_dep git
 require_dep jq
 require_dep tmux
 
-if [[ ! -f "$SESSION_INDEX" ]]; then
-  if [[ -n "$SESSION_REF" && "$USE_LAST" -eq 0 ]]; then
-    CREATE_NEW_SESSION=1
-    THREAD_NAME="$SESSION_REF"
-  else
-    echo "Error: Codex session index not found at $SESSION_INDEX"
+if [[ "$ACTION" == "open" ]]; then
+  require_dep codex
+
+  if [[ ! -f "$SESSION_INDEX" ]]; then
+    if [[ -n "$SESSION_REF" && "$USE_LAST" -eq 0 ]]; then
+      CREATE_NEW_SESSION=1
+      THREAD_NAME="$SESSION_REF"
+    else
+      echo "Error: Codex session index not found at $SESSION_INDEX"
+      exit 1
+    fi
+  fi
+
+  resolve_open_target
+
+  if [[ -z "$WORKTREE_NAME" ]]; then
+    WORKTREE_NAME="$(slugify "$THREAD_NAME")"
+  fi
+
+  if [[ -z "$WORKTREE_NAME" ]]; then
+    echo "Error: Could not derive a worktree name from thread name '$THREAD_NAME'"
     exit 1
   fi
-fi
 
-if [[ "$CREATE_NEW_SESSION" -eq 0 ]]; then
-  resolve_session
-fi
+  REPO_ROOT="$(resolve_repo_root)"
+  WORKTREE_BASE="$(resolve_worktree_base)"
+  WORKTREE_PATH="$WORKTREE_BASE/$WORKTREE_NAME"
+  BRANCH_NAME="worktree-$WORKTREE_NAME"
+  TMUX_SESSION_NAME="$WORKTREE_NAME"
 
-if [[ -z "$WORKTREE_NAME" ]]; then
-  WORKTREE_NAME="$(slugify "$THREAD_NAME")"
-fi
+  mkdir -p "$WORKTREE_BASE"
 
-if [[ -z "$WORKTREE_NAME" ]]; then
-  echo "Error: Could not derive a worktree name from thread name '$THREAD_NAME'"
-  exit 1
-fi
+  if [[ ! -d "$WORKTREE_PATH" ]]; then
+    echo "Fetching latest branches..."
+    git -C "$REPO_ROOT" fetch origin
 
-REPO_ROOT="$(resolve_repo_root)"
-WORKTREE_BASE="$HOME/olympus-worktrees"
-WORKTREE_PATH="$WORKTREE_BASE/$WORKTREE_NAME"
-BRANCH_NAME="worktree-$WORKTREE_NAME"
-TMUX_SESSION_NAME="$WORKTREE_NAME"
-
-mkdir -p "$WORKTREE_BASE"
-
-if [[ ! -d "$WORKTREE_PATH" ]]; then
-  echo "Fetching latest branches..."
-  git -C "$REPO_ROOT" fetch origin
-
-  if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH_NAME"; then
-    echo "Creating worktree from existing branch $BRANCH_NAME..."
-    git -C "$REPO_ROOT" worktree add "$WORKTREE_PATH" "$BRANCH_NAME"
-  else
-    echo "Creating worktree $WORKTREE_NAME from origin/main..."
-    git -C "$REPO_ROOT" worktree add -b "$BRANCH_NAME" "$WORKTREE_PATH" origin/main
+    if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH_NAME"; then
+      echo "Creating worktree from existing branch $BRANCH_NAME..."
+      git -C "$REPO_ROOT" worktree add "$WORKTREE_PATH" "$BRANCH_NAME"
+    else
+      echo "Creating worktree $WORKTREE_NAME from origin/main..."
+      git -C "$REPO_ROOT" worktree add -b "$BRANCH_NAME" "$WORKTREE_PATH" origin/main
+    fi
   fi
-fi
 
-echo "Session:   $THREAD_NAME"
-echo "Worktree:  $WORKTREE_PATH"
-echo "Branch:    $BRANCH_NAME"
-echo "Tmux:      $TMUX_SESSION_NAME"
-echo ""
+  echo "Session:   $THREAD_NAME"
+  echo "Worktree:  $WORKTREE_PATH"
+  echo "Branch:    $BRANCH_NAME"
+  echo "Tmux:      $TMUX_SESSION_NAME"
+  echo ""
 
-if tmux has-session -t "$TMUX_SESSION_NAME" 2>/dev/null; then
-  echo "Attaching to existing tmux session..."
-else
-  if [[ "$CREATE_NEW_SESSION" -eq 1 ]]; then
-    echo "Starting a new Codex session in a new tmux session..."
-    tmux new-session -d -s "$TMUX_SESSION_NAME" -c "$WORKTREE_PATH" \
-      "exec codex -C \"$WORKTREE_PATH\" \"$THREAD_NAME\""
+  if tmux has-session -t "$TMUX_SESSION_NAME" 2>/dev/null; then
+    echo "Attaching to existing tmux session..."
   else
-    echo "Starting Codex in a new tmux session..."
-    tmux new-session -d -s "$TMUX_SESSION_NAME" -c "$WORKTREE_PATH" \
-      "exec codex resume \"$SESSION_ID\" --cd \"$WORKTREE_PATH\""
+    if [[ "$CREATE_NEW_SESSION" -eq 1 ]]; then
+      echo "Starting a new Codex session in a new tmux session..."
+      tmux new-session -d -s "$TMUX_SESSION_NAME" -c "$WORKTREE_PATH" \
+        "exec codex -C \"$WORKTREE_PATH\" \"$THREAD_NAME\""
+    else
+      echo "Starting Codex in a new tmux session..."
+      tmux new-session -d -s "$TMUX_SESSION_NAME" -c "$WORKTREE_PATH" \
+        "exec codex resume \"$SESSION_ID\" --cd \"$WORKTREE_PATH\""
+    fi
   fi
-fi
 
-if [[ -n "${TMUX:-}" ]]; then
-  exec tmux switch-client -t "$TMUX_SESSION_NAME"
+  if [[ -n "${TMUX:-}" ]]; then
+    tmux switch-client -t "$TMUX_SESSION_NAME"
+  else
+    tmux attach-session -t "$TMUX_SESSION_NAME"
+  fi
 else
-  exec tmux attach-session -t "$TMUX_SESSION_NAME"
+  resolve_delete_target
+  delete_worktree
 fi
